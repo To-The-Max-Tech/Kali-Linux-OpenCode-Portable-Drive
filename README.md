@@ -15,6 +15,7 @@ The project is designed to help security professionals organize authorized penet
 - [Project Overview](#-project-overview)
 - [Features](#-features)
 - [Repository Structure](#-repository-structure)
+- [Build & Development](#-build--development)
 - [AI Tool Suite](#-ai-tool-suite)
 - [Hardware Requirements](#-hardware-requirements)
 - [Quick Start](#-quick-start)
@@ -25,7 +26,6 @@ The project is designed to help security professionals organize authorized penet
 - [USB vs. Portable SSD](#-usb-vs-portable-ssd)
 - [Security Best Practices](#-security-best-practices)
 - [Documentation](#-documentation)
-- [Credits](#-credits)
 - [Project Roadmap](#-project-roadmap)
 - [Contact and Community](#-contact-and-community)
 - [Disclaimer](#-disclaimer)
@@ -159,8 +159,6 @@ An external SSD is recommended for larger installations, Docker workloads, and l
 
 ## 📁 Repository Structure
 
-The following represents the intended project organization. Individual component directories and files may vary depending on which integrations have been installed or added.
-
 ```text
 Kali-Linux-OpenCode-Portable-Drive/
 │
@@ -169,7 +167,7 @@ Kali-Linux-OpenCode-Portable-Drive/
 │   └── USAGE.md
 │
 ├── kali-mcp/
-│   ├── kali-mcp-server/
+│   ├── kali_mcp_server/
 │   ├── sessions/
 │   ├── tests/
 │   ├── docker-compose.yml
@@ -177,7 +175,13 @@ Kali-Linux-OpenCode-Portable-Drive/
 │   └── install_check.py
 │
 ├── opencode-shannon-plugin/
-│   └── plugin files and configuration
+│   ├── src/                   # TypeScript source code
+│   ├── tests/                 # Plugin tests
+│   ├── Dockerfile             # Shannon Tools Docker image
+│   ├── pyproject.toml
+│   └── scripts/
+│       ├── install_global.py
+│       └── test_jsonc.py
 │
 ├── postinstall/
 │   ├── opencode-setup.sh
@@ -185,14 +189,74 @@ Kali-Linux-OpenCode-Portable-Drive/
 │
 ├── scripts/
 │   ├── backup-config.sh
-│   └── deploy-node.sh
+│   ├── deploy-node.sh
+│   └── test_jsonc.py
 │
-├── build-kali-portable.sh
-├── LICENSE
+├── build-kali-portable.sh      # Build orchestration script
+├── kali-portable-gui.py        # Tkinter GUI front-end
 └── README.md
 ```
 
-Additional directories may be created for local AI models, engagement data, CLI Agent files, and other integrations.
+### Build and Development Tools
+
+- **`build-kali-portable.sh`** - Main build script for compiling all components
+- **`kali-portable-gui.py`** - Graphical interface for the build process
+- **`scripts/test_jsonc.py`** - JSONC configuration validator
+
+---
+
+## 🛠️ Build & Development
+
+### Project Build Script
+
+The `build-kali-portable.sh` script handles building all project components:
+
+- **Kali MCP Docker Image**: Security tools MCP server container
+- **Shannon Plugin**: TypeScript-based OpenCode plugin for pentesting
+- **Shannon Tools Docker Image**: All-in-one security testing container
+
+### Build Options
+
+| Component | Docker Tag | Description |
+|-----------|------------|-------------|
+| Kali MCP | `kali-mcp-server` | Kali security tools MCP server |
+| Shannon Plugin | (compiled to) `dist/` | OpenCode security plugin |
+| Shannon Docker | `shannon-tools` | Pentesting tools container |
+
+### Environment Variables
+
+```bash
+KALI_MCP_TAG=kali-mcp-server      # Kali MCP Docker image tag
+SHANNON_DOCKER_TAG=shannon-tools  # Shannon Tools Docker image tag
+```
+
+### Development Setup
+
+```bash
+# Clone and enter project directory
+cd Kali-Opencode
+
+# Build all components with verification
+./build-kali-portable.sh --clean --verify
+
+# Or build specific components
+./build-kali-portable.sh --kali-mcp
+./build-kali-portable.sh --shannon-plugin
+./build-kali-portable.sh --shannon-docker
+```
+
+### Running Tests
+
+```bash
+# Kali MCP tests
+cd kali-mcp && ./run_tests.sh all
+
+# Shannon Plugin typecheck
+cd opencode-shannon-plugin && bun run typecheck
+
+# Shannon Plugin build
+cd opencode-shannon-plugin && bun run build
+```
 
 ---
 
@@ -293,9 +357,9 @@ For larger models, consider a system with additional RAM and suitable GPU accele
 ### 1. Clone the Repository
 
 ```bash
-git clone https://github.com/To-The-Max-Tech/Kali-OpenCode-Portable-Drive.git Kali-Linux-OpenCode-Portable-Drive
+git clone https://github.com/To-The-Max-Tech/Kali-OpenCode-Portable-Drive.git Kali-Opencode
 
-cd Kali-Linux-OpenCode-Portable-Drive
+cd Kali-Opencode
 ```
 
 The local directory uses the updated project name. The GitHub repository URL above retains its existing repository slug.
@@ -308,12 +372,44 @@ The project builder is:
 build-kali-portable.sh
 ```
 
+A graphical front-end is also available:
+
+```bash
+python3 kali-portable-gui.py
+```
+
+#### Build Script Options
+
 Review its options before running it:
 
 ```bash
 chmod +x build-kali-portable.sh
 
 ./build-kali-portable.sh --help
+```
+
+Build options:
+
+| Option | Description |
+|--------|-------------|
+| `--all` | Build all components (default) |
+| `--kali-mcp` | Build only Kali MCP Docker image |
+| `--shannon-plugin` | Build only Shannon Plugin (TypeScript) |
+| `--shannon-docker` | Build only Shannon Tools Docker image |
+| `--clean` | Clean build artifacts before building |
+| `--verify` | Verify builds after completion |
+
+Examples:
+
+```bash
+# Build all components
+./build-kali-portable.sh
+
+# Build and verify Kali MCP only
+./build-kali-portable.sh --kali-mcp --verify
+
+# Clean and build all
+./build-kali-portable.sh --clean --all
 ```
 
 ### ⚠️ Important: Disk Destruction Warning
@@ -595,6 +691,24 @@ See [docs/SECURITY.md](docs/SECURITY.md) for additional information.
 | [README-OPENCODE.txt](postinstall/README-OPENCODE.txt) | OpenCode setup information                 |
 | [LICENSE](LICENSE)                                     | Project licensing                          |
 
+| Build Script | Description |
+|--------------|-------------|
+| `build-kali-portable.sh` | Build orchestration for all Docker images and TypeScript |
+| `kali-portable-gui.py` | Tkinter GUI front-end for the build script |
+
+**Quick Build Commands**
+
+```bash
+# Build all components with verification
+./build-kali-portable.sh --clean --verify
+
+# Build Kali MCP only
+./build-kali-portable.sh --kali-mcp
+
+# Build Shannon Plugin (TypeScript) only
+./build-kali-portable.sh --shannon-plugin
+```
+
 ---
 
 ## 🙏 Credits
@@ -624,6 +738,9 @@ The following roadmap separates the existing project foundation from planned imp
 - [x] Post-installation setup script.
 - [x] Persistence-only recovery mode.
 - [x] Initial project documentation.
+- [x] Build orchestration script (`build-kali-portable.sh`).
+- [x] Tkinter GUI for build process (`kali-portable-gui.py`).
+- [x] Build verification and component testing.
 
 ### Planned Improvements
 

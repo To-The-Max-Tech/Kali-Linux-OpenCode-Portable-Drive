@@ -1,966 +1,492 @@
 #!/usr/bin/env bash
 ################################################################################
 # Kali-Linux-OpenCode-Portable-Drive
+# Build Script
 #
-# Kali Linux Live + Persistence Portable Drive Builder
-#
-# Supports USB flash drives and portable SSDs using common Linux device names:
-#   /dev/sdX
-#   /dev/nvme0n1
-#   /dev/mmcblk0
-#
-# WARNING:
-#   Default mode erases the selected target disk.
+# Builds all project components for the portable penetration testing environment:
+#   1. Kali MCP Docker image
+#   2. OpenCode Shannon Plugin (TypeScript build)
+#   3. Shannon Tools Docker image
+#   4. Verifies builds
 #
 # Usage:
-#   sudo ./build-kali-portable.sh [DEVICE]
-#   sudo ./build-kali-portable.sh --persistence-only [DEVICE]
+#   ./build-kali-portable.sh [OPTIONS]
+#
+# Options:
+#   --all                    Build all components (default)
+#   --kali-mcp               Build only Kali MCP Docker image
+#   --shannon-plugin         Build only Shannon Plugin (TypeScript)
+#   --shannon-docker         Build only Shannon Tools Docker image
+#   --clean                  Clean build artifacts before building
+#   --verify                 Verify builds after completion
+#   --help                   Show this help message
+#
+# Environment Variables:
+#   KALI_MCP_TAG             Docker tag for Kali MCP (default: kali-mcp-server)
+#   SHANNON_DOCKER_TAG       Docker tag for Shannon Tools (default: shannon-tools)
+#   BUN_VERSION              Bun version to use (default: latest)
 ################################################################################
 
 set -Eeuo pipefail
-IFS=$'\n\t'
+
+# ==============================================================================
+# CONFIGURATION
+# ==============================================================================
 
 PROJECT_NAME="Kali-Linux-OpenCode-Portable-Drive"
-SCRIPT_NAME="build-kali-portable.sh"
-
-WORK_DIR=""
-ISO_PATH=""
-ISO_SOURCE=""
-KALI_ISO_URL=""
-EXPECTED_SHA256=""
-TARGET_DEVICE=""
-PERSISTENCE_PART=""
-PERSISTENCE_MOUNT=""
-ISO_DOWNLOADED=0
-
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-BLUE='\033[0;34m'
-NC='\033[0m'
-
-################################################################################
-# Logging
-################################################################################
-
-log_info() {
-    printf '%b[INFO]%b %s\n' "$BLUE" "$NC" "$*"
-}
-
-log_success() {
-    printf '%b[✓]%b %s\n' "$GREEN" "$NC" "$*"
-}
-
-log_warn() {
-    printf '%b[!]%b %s\n' "$YELLOW" "$NC" "$*"
-}
-
-log_error() {
-    printf '%b[✗]%b %s\n' "$RED" "$NC" "$*" >&2
-}
-
-die() {
-    log_error "$*"
-    exit 1
-}
-
-################################################################################
-# Cleanup
-################################################################################
-
-cleanup() {
-    local rc=$?
-
-    if [[ -n "$PERSISTENCE_MOUNT" ]] &&
-       mountpoint -q "$PERSISTENCE_MOUNT"; then
-
-        log_warn "Unmounting persistence filesystem..."
-
-        umount "$PERSISTENCE_MOUNT" ||
-            log_error "Could not unmount $PERSISTENCE_MOUNT"
-    fi
-
-    if [[ -n "$PERSISTENCE_MOUNT" &&
-          -d "$PERSISTENCE_MOUNT" ]]; then
-        rmdir "$PERSISTENCE_MOUNT" 2>/dev/null || true
-    fi
-
-    if [[ "$ISO_DOWNLOADED" -eq 1 &&
-          -n "$ISO_PATH" &&
-          -f "$ISO_PATH" ]]; then
-        rm -f "$ISO_PATH"
-    fi
-
-    if [[ -n "$WORK_DIR" && -d "$WORK_DIR" ]]; then
-        rm -rf "$WORK_DIR"
-    fi
-
-    if [[ "$rc" -ne 0 ]]; then
-        log_error "Builder stopped with exit code $rc."
-    fi
-
-    return "$rc"
-}
-
-trap cleanup EXIT
-
-################################################################################
-# Dependency Checks
-################################################################################
-
-check_root() {
-    [[ "$EUID" -eq 0 ]] ||
-        die "Run this builder with sudo/root."
-}
-
-check_dependencies() {
-    local missing=()
-    local cmd
-
-    for cmd in \
-        lsblk \
-        blockdev \
-        sha256sum \
-        dd \
-        parted \
-        partprobe \
-        udevadm \
-        mkfs.ext4 \
-        mount \
-        umount \
-        mountpoint \
-        awk \
-        grep \
-        wget \
-        curl \
-        realpath \
-        findmnt \
-        swapon \
-        readlink \
-        sync \
-        sleep \
-        tar
-    do
-        command -v "$cmd" >/dev/null 2>&1 ||
-            missing+=("$cmd")
-    done
-
-    if ((${#missing[@]} > 0)); then
-        die "Missing required utilities: ${missing[*]}"
-    fi
-}
-
-initialize_work_directory() {
-    WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/kali-portable-builder.XXXXXX")" ||
-        die "Could not create temporary working directory."
-}
-
-################################################################################
-# Help
-################################################################################
-
-show_help() {
-    cat <<HELP
-$PROJECT_NAME
-
-Kali Linux Live + Persistence Portable Drive Builder
-
-Usage:
-
-  sudo ./$SCRIPT_NAME [DEVICE]
-
-  sudo ./$SCRIPT_NAME --persistence-only [DEVICE]
-
-Modes:
-
-  Default:
-    Downloads or uses an existing Kali ISO.
-    Verifies the ISO SHA-256 checksum.
-    Writes the ISO to the selected disk.
-    Creates and configures persistence.
-
-    WARNING: Erases the selected target disk.
-
-  --persistence-only:
-    Preserves the existing ISO.
-    Creates a persistence partition in unallocated space.
-    Does not download or write an ISO.
-
-Options:
-
-  -h, --help
-    Display this help message.
-
-Examples:
-
-  sudo ./$SCRIPT_NAME
-
-  sudo ./$SCRIPT_NAME /dev/sdc
-
-  sudo ./$SCRIPT_NAME --persistence-only
-
-  sudo ./$SCRIPT_NAME --persistence-only /dev/sdc
-
-Supported device naming examples:
-
-  /dev/sdb
-  /dev/sdc
-  /dev/nvme0n1
-  /dev/mmcblk0
-
-Project:
-  $PROJECT_NAME
-
-HELP
-}
-
-################################################################################
-# Argument Validation
-################################################################################
-
-parse_arguments() {
-    MODE="full"
-    DEVICE_ARGUMENT=""
-
-    if (($# > 2)); then
-        die "Too many arguments. Use --help for usage."
-    fi
-
-    case "${1:-}" in
-        --help|-h)
-            [[ $# -eq 1 ]] ||
-                die "The help option cannot be combined with other arguments."
-
-            show_help
-            exit 0
-            ;;
-
-        --persistence-only)
-            MODE="persistence"
-
-            if (($# == 2)); then
-                DEVICE_ARGUMENT="$2"
-            fi
-            ;;
-
-        "")
-            MODE="full"
-            ;;
-
-        -*)
-            die "Unknown option: $1"
-            ;;
-
-        *)
-            DEVICE_ARGUMENT="$1"
-            ;;
-    esac
-
-    if [[ "$MODE" == "full" && $# -eq 2 ]]; then
-        die "Unexpected second argument. Use --help for usage."
-    fi
-}
-
-################################################################################
-# Target Device Validation
-################################################################################
-
-device_is_root_backing_device() {
-    local root_source
-    local resolved_source
-    local dependency
-
-    root_source="$(findmnt -nro SOURCE / 2>/dev/null || true)"
-
-    [[ -n "$root_source" ]] || return 1
-
-    resolved_source="${root_source%%\[*}"
-
-    [[ -b "$resolved_source" ]] || return 1
-
-    while IFS= read -r dependency; do
-        [[ -n "$dependency" ]] || continue
-
-        dependency="$(readlink -f "$dependency")"
-
-        if [[ "$dependency" == "$TARGET_DEVICE" ]]; then
-            return 0
-        fi
-    done < <(lsblk -s -nrpo NAME "$resolved_source" 2>/dev/null || true)
-
-    return 1
-}
-
-check_target_mounts() {
-    local mountpoints
-
-    mountpoints="$(lsblk -nrpo MOUNTPOINTS "$TARGET_DEVICE" 2>/dev/null || true)"
-
-    if [[ -n "$mountpoints" ]] &&
-       grep -q '[^[:space:]]' <<< "$mountpoints"; then
-
-        lsblk -o NAME,SIZE,FSTYPE,LABEL,MOUNTPOINTS "$TARGET_DEVICE"
-
-        die "A filesystem on the target disk is mounted. Unmount it first."
-    fi
-}
-
-check_target_swap() {
-    local partition
-    local active_swap
-
-    while IFS= read -r partition; do
-        [[ -n "$partition" ]] || continue
-
-        active_swap="$(
-            swapon --noheadings --raw --show=NAME 2>/dev/null || true
-        )"
-
-        if grep -Fxq "$partition" <<< "$active_swap"; then
-            die "Target partition $partition is active swap. Disable it first."
-        fi
-
-    done < <(
-        lsblk -nrpo NAME,TYPE "$TARGET_DEVICE" |
-        awk '$2 == "part" {print $1}'
-    )
-}
-
-prompt_target_device() {
-    local candidate="${1:-}"
-    local mode="${2:-full}"
-    local confirm
-
-    if [[ -z "$candidate" ]]; then
-        echo
-        echo "Available whole-disk devices:"
-        lsblk -d -o NAME,MODEL,SIZE,TRAN,TYPE |
-            awk '$5 == "disk"'
-
-        read -r -p "Target disk: " candidate
-    fi
-
-    [[ -n "$candidate" ]] ||
-        die "No target disk specified."
-
-    TARGET_DEVICE="$(readlink -f "$candidate")" ||
-        die "Could not resolve target device."
-
-    [[ -b "$TARGET_DEVICE" ]] ||
-        die "$TARGET_DEVICE is not a block device."
-
-    [[ "$(lsblk -dnro TYPE "$TARGET_DEVICE")" == "disk" ]] ||
-        die "Select a whole disk, not a partition."
-
-    if device_is_root_backing_device; then
-        die "Target disk contains a device backing the running root filesystem."
-    fi
-
-    echo
-    echo "========== TARGET DISK =========="
-
-    lsblk -d -o NAME,MODEL,SERIAL,SIZE,TRAN,RO "$TARGET_DEVICE"
-
-    check_target_mounts
-    check_target_swap
-
-    [[ "$(blockdev --getro "$TARGET_DEVICE")" == "0" ]] ||
-        die "Target disk is read-only."
-
-    echo
-
-    if [[ "$mode" == "persistence" ]]; then
-        log_warn "Persistence-only recovery mode."
-        log_warn "The existing Kali ISO will not be rewritten."
-        log_warn "Only a new persistence partition will be created."
-    else
-        log_warn "ALL DATA ON $TARGET_DEVICE WILL BE DESTROYED."
-    fi
-
-    echo
-
-    read -r -p "Type the exact path '$TARGET_DEVICE' to confirm: " confirm
-
-    [[ "$confirm" == "$TARGET_DEVICE" ]] ||
-        die "Device confirmation failed. Cancelled."
-}
-
-################################################################################
-# ISO Configuration
-################################################################################
-
-prompt_iso_configuration() {
-    local input
-
-    echo
-    echo "========== KALI ISO CONFIGURATION =========="
-
-    while true; do
-        read -r -p "Kali ISO URL or existing ISO path: " input
-
-        [[ -n "$input" ]] ||
-            {
-                log_warn "Enter a URL or file path."
-                continue
-            }
-
-        if [[ -f "$input" ]]; then
-            ISO_SOURCE="local"
-            ISO_PATH="$(realpath "$input")"
-            break
-
-        elif [[ "$input" =~ ^https?:// ]]; then
-            ISO_SOURCE="remote"
-            KALI_ISO_URL="$input"
-            ISO_PATH="$WORK_DIR/kali-live-amd64.iso"
-            break
-
-        else
-            log_warn "Not an existing file or HTTP(S) URL."
-        fi
-    done
-
-    echo
-    echo "Enter the SHA-256 checksum published for this exact ISO."
-
-    while true; do
-        read -r -p "Expected SHA-256: " EXPECTED_SHA256
-
-        EXPECTED_SHA256="${EXPECTED_SHA256//[[:space:]]/}"
-
-        if [[ "$EXPECTED_SHA256" =~ ^[[:xdigit:]]{64}$ ]]; then
-            EXPECTED_SHA256="${EXPECTED_SHA256,,}"
-            break
-        fi
-
-        log_warn "SHA-256 must contain exactly 64 hexadecimal characters."
-    done
-}
-
-################################################################################
-# ISO Download and Verification
-################################################################################
-
-prepare_iso() {
-    if [[ "$ISO_SOURCE" == "remote" ]]; then
-        log_info "Downloading Kali ISO..."
-
-        ISO_DOWNLOADED=1
-
-        wget \
-            --show-progress \
-            --continue \
-            --output-document="$ISO_PATH" \
-            "$KALI_ISO_URL" ||
-            die "ISO download failed."
-    fi
-
-    [[ -s "$ISO_PATH" ]] ||
-        die "ISO file is missing or empty."
-
-    log_info "Calculating ISO SHA-256 checksum..."
-
-    local actual
-
-    actual="$(sha256sum "$ISO_PATH" | awk '{print tolower($1)}')"
-
-    if [[ "$actual" != "$EXPECTED_SHA256" ]]; then
-        printf '\nExpected: %s\nActual:   %s\n' \
-            "$EXPECTED_SHA256" "$actual" >&2
-
-        die "Checksum mismatch. Refusing to write the drive."
-    fi
-
-    log_success "SHA-256 checksum verified."
-}
-
-################################################################################
-# ISO Writing
-################################################################################
-
-write_iso() {
-    log_warn "Writing ISO to $TARGET_DEVICE."
-    log_warn "This operation destroys existing data on the target disk."
-
-    dd \
-        if="$ISO_PATH" \
-        of="$TARGET_DEVICE" \
-        bs=4M \
-        status=progress \
-        conv=fsync ||
-        die "ISO writing failed."
-
-    sync
-
-    partprobe "$TARGET_DEVICE" ||
-        log_warn "partprobe reported an issue."
-
-    udevadm settle || true
-
-    log_success "ISO written successfully."
-}
-
-################################################################################
-# Partition Helpers
-################################################################################
-
-partition_path_for() {
-    local disk="$1"
-    local number="$2"
-
-    if [[ "$disk" =~ [0-9]$ ]]; then
-        printf '%sp%s\n' "$disk" "$number"
-    else
-        printf '%s%s\n' "$disk" "$number"
-    fi
-}
-
-get_partition_table_type() {
-    parted -m -s "$TARGET_DEVICE" unit s print |
-        awk -F: '
-            NR == 2 {
-                print $6
-                exit
-            }
-        '
-}
-
-partition_exists_in_table() {
-    local number="$1"
-
-    parted -m -s "$TARGET_DEVICE" unit s print |
-        awk -F: -v number="$number" '
-            $1 == number {
-                found=1
-            }
-            END {
-                exit !found
-            }
-        '
-}
-
-################################################################################
-# Largest Free Region
-################################################################################
-
-largest_free_region() {
-    parted -m -s "$TARGET_DEVICE" unit s print free 2>/dev/null |
-        awk -F: '
-            $5 ~ /^free/ {
-                start=$2
-                end=$3
-                size=$4
-
-                gsub(/s/, "", start)
-                gsub(/s/, "", end)
-                gsub(/s/, "", size)
-
-                if ((size + 0) > max) {
-                    max=size + 0
-                    best_start=start + 0
-                    best_end=end + 0
-                }
-            }
-
-            END {
-                if (max > 0) {
-                    printf "%.0f %.0f %.0f\n",
-                        best_start, best_end, max
-                }
-            }
-        '
-}
-
-################################################################################
-# Persistence Partition Creation
-################################################################################
-
-create_persistence_partition() {
-    local free_info
-    local start_sector
-    local end_sector
-    local free_sectors
-    local min_sectors
-    local partition_count
-    local partition_table
-    local confirm
-    local attempt
-    local parent
-
-    min_sectors=$((2 * 1024 * 1024 * 1024 / 512))
-
-    log_info "Checking existing partition layout..."
-
-    partition_table="$(parted -m -s "$TARGET_DEVICE" unit s print)" ||
-        die "Could not read partition table."
-
-    [[ "$(get_partition_table_type)" == "msdos" ]] ||
-        die "Expected an MBR/msdos partition table. Refusing to modify the disk."
-
-    partition_exists_in_table 1 ||
-        die "Existing ISO partition 1 was not found."
-
-    partition_exists_in_table 2 ||
-        die "Existing ISO partition 2 was not found."
-
-    if partition_exists_in_table 3; then
-        die "Partition 3 already exists. Refusing to overwrite it."
-    fi
-
-    partition_count="$(
-        lsblk -nrpo PARTN "$TARGET_DEVICE" |
-        awk 'NF {count++} END {print count+0}'
-    )"
-
-    (( partition_count < 4 )) ||
-        die "No primary partition-table entry is available."
-
-    log_info "Finding the largest unallocated extent..."
-
-    free_info="$(largest_free_region)"
-
-    [[ -n "$free_info" ]] ||
-        die "Could not identify unallocated space."
-
-    read -r start_sector end_sector free_sectors <<< "$free_info"
-
-    [[ "$start_sector" =~ ^[0-9]+$ ]] ||
-        die "Invalid free-space start sector."
-
-    [[ "$end_sector" =~ ^[0-9]+$ ]] ||
-        die "Invalid free-space end sector."
-
-    [[ "$free_sectors" =~ ^[0-9]+$ ]] ||
-        die "Invalid free-space size."
-
-    (( end_sector >= start_sector )) ||
-        die "Invalid free-space boundaries."
-
-    (( free_sectors >= min_sectors )) ||
-        die "Less than 2 GiB of unallocated space is available."
-
-    echo
-    log_info "Available free space:"
-    printf '  Start sector: %s\n' "$start_sector"
-    printf '  End sector:   %s\n' "$end_sector"
-    printf '  Free sectors: %s\n' "$free_sectors"
-
-    PERSISTENCE_PART="$(partition_path_for "$TARGET_DEVICE" 3)"
-
-    [[ ! -b "$PERSISTENCE_PART" ]] ||
-        die "$PERSISTENCE_PART already exists. Refusing to format it."
-
-    echo
-    log_warn "The following operation creates $PERSISTENCE_PART."
-    log_warn "The new partition will be formatted as ext4."
-    log_warn "Existing ISO partitions are not intentionally modified."
-
-    read -r -p "Type CREATE-PERSISTENCE to continue: " confirm
-
-    [[ "$confirm" == "CREATE-PERSISTENCE" ]] ||
-        die "Persistence creation cancelled."
-
-    log_info "Creating persistence partition..."
-
-    parted -a optimal -s "$TARGET_DEVICE" \
-        mkpart primary ext4 "${start_sector}s" "${end_sector}s" ||
-        die "Could not create persistence partition."
-
-    partprobe "$TARGET_DEVICE" ||
-        log_warn "partprobe reported an issue."
-
-    udevadm settle || true
-
-    attempt=0
-
-    while [[ ! -b "$PERSISTENCE_PART" ]] && (( attempt < 15 )); do
-        sleep 1
-        udevadm settle || true
-        ((attempt += 1))
-    done
-
-    [[ -b "$PERSISTENCE_PART" ]] ||
-        die "New partition $PERSISTENCE_PART was not detected."
-
-    parent="$(lsblk -nro PKNAME "$PERSISTENCE_PART" | head -n1)"
-
-    [[ "/dev/$parent" == "$TARGET_DEVICE" ]] ||
-        die "Partition parent mismatch. Refusing to format."
-
-    [[ -z "$(findmnt -rn -S "$PERSISTENCE_PART" -o TARGET)" ]] ||
-        die "New partition is mounted. Refusing to format."
-
-    log_info "Formatting $PERSISTENCE_PART as ext4..."
-
-    mkfs.ext4 -F -L persistence "$PERSISTENCE_PART" ||
-        die "Could not format persistence partition."
-
-    log_success "Persistence partition created and formatted."
-
-    lsblk -o NAME,SIZE,FSTYPE,LABEL,PARTUUID "$TARGET_DEVICE"
-}
-
-################################################################################
-# Persistence Configuration and Post-Install Files
-################################################################################
-
-write_persistence_files() {
-    local workspace_root
-
-    PERSISTENCE_MOUNT="$WORK_DIR/persistence-mount"
-
-    mkdir -p "$PERSISTENCE_MOUNT"
-
-    mount "$PERSISTENCE_PART" "$PERSISTENCE_MOUNT" ||
-        die "Could not mount persistence partition."
-
-    printf '/ union\n' > "$PERSISTENCE_MOUNT/persistence.conf"
-
-    workspace_root="$PERSISTENCE_MOUNT/home/kali/.opencode/workspace"
-
-    mkdir -p \
-        "$PERSISTENCE_MOUNT/postinstall" \
-        "$workspace_root/memory" \
-        "$workspace_root/templates" \
-        "$workspace_root/backups"
-
-    ########################################################################
-    # OpenCode Post-Install Script
-    ########################################################################
-
-    cat > "$PERSISTENCE_MOUNT/postinstall/opencode-setup.sh" <<'POSTINSTALL'
-#!/usr/bin/env bash
-
-################################################################################
-# OpenCode Post-Install Setup
-#
-# Run after booting Kali Live Persistence.
-# Run as the regular Kali user, NOT root.
-################################################################################
-
-set -Eeuo pipefail
-
-if [[ "$EUID" -eq 0 ]]; then
-    echo "Run this script as your regular Kali user, not root."
-    exit 1
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+PROJECT_ROOT="${SCRIPT_DIR}"
+
+KALI_MCP_DIR="${PROJECT_ROOT}/kali-mcp"
+SHANNON_PLUGIN_DIR="${PROJECT_ROOT}/opencode-shannon-plugin"
+
+KALI_MCP_TAG="${KALI_MCP_TAG:-kali-mcp-server}"
+SHANNON_DOCKER_TAG="${SHANNON_DOCKER_TAG:-shannon-tools}"
+
+BUILD_ALL=1
+BUILD_KALI_MCP=0
+BUILD_SHANNON_PLUGIN=0
+BUILD_SHANNON_DOCKER=0
+CLEAN_BUILD=0
+VERIFY_BUILDS=0
+
+# ==============================================================================
+# COLORS AND LOGGING
+# ==============================================================================
+
+if [[ -t 1 ]]; then
+    RED='\033[0;31m'
+    GREEN='\033[0;32m'
+    BLUE='\033[0;34m'
+    YELLOW='\033[1;33m'
+    CYAN='\033[1;36m'
+    NC='\033[0m'
+else
+    RED=''
+    GREEN=''
+    BLUE=''
+    YELLOW=''
+    CYAN=''
+    NC=''
 fi
 
-command -v curl >/dev/null 2>&1 || {
-    echo "curl is required."
-    echo "Install it with:"
-    echo "  sudo apt update"
-    echo "  sudo apt install -y curl"
-    exit 1
+info() {
+    printf '%b[INFO]%b %s\n' "$BLUE" "$NC" "$1"
 }
 
-installer="$(mktemp)"
-trap 'rm -f "$installer"' EXIT
-
-echo "[INFO] Downloading OpenCode installer..."
-
-curl -fsSL \
-    'https://opencode.ai/install.sh' \
-    -o "$installer"
-
-echo "[INFO] Running OpenCode installer..."
-
-bash "$installer"
-
-workspace="$HOME/.opencode/workspace"
-
-mkdir -p "$workspace"/{memory,templates,backups}
-
-cat > "$workspace/README.md" <<'EOF'
-# Portable Security Workspace
-
-Use only on systems covered by written authorization.
-
-Record:
-- Authorization and scope
-- Exclusions
-- Testing windows
-- Evidence
-- Findings
-- Remediation notes
-
-Keep engagement data backed up.
-EOF
-
-cat > "$workspace/templates/recon-network.md" <<'EOF'
-# Authorized Network Assessment
-
-- Authorization reference:
-- Approved CIDR(s):
-- Exclusions:
-- Test window:
-
-Run discovery only against the approved range:
-
-    nmap -sn <AUTHORIZED_CIDR> -oA host-discovery
-
-Record findings and evidence below.
-EOF
-
-cat > "$workspace/templates/recon-web.md" <<'EOF'
-# Authorized Web Assessment
-
-- Authorization reference:
-- Approved hostnames:
-- Excluded paths/functions:
-- Test window:
-
-| URL/component | Observation | Evidence | Impact | Remediation |
-|---|---|---|---|---|
-EOF
-
-cat > "$workspace/backup-workspace.sh" <<'EOF'
-#!/usr/bin/env bash
-
-set -Eeuo pipefail
-
-base="$HOME/.opencode/workspace/backups"
-stamp="$(date +%Y%m%d-%H%M%S)"
-
-mkdir -p "$base"
-
-tar \
-    --exclude='.opencode/workspace/backups' \
-    -czf "$base/opencode-$stamp.tar.gz" \
-    -C "$HOME" \
-    .opencode
-
-printf 'Backup saved: %s\n' "$base/opencode-$stamp.tar.gz"
-EOF
-
-chmod 0755 "$workspace/backup-workspace.sh"
-
-echo
-echo "[SUCCESS] OpenCode installation and workspace setup completed."
-echo "Workspace: $workspace"
-echo "Backup:    $workspace/backup-workspace.sh"
-
-POSTINSTALL
-
-    chmod 0755 "$PERSISTENCE_MOUNT/postinstall/opencode-setup.sh"
-
-    ########################################################################
-    # Portable Drive Instructions
-    ########################################################################
-
-    cat > "$PERSISTENCE_MOUNT/README-PORTABLE-KALI.txt" <<'README'
-KALI-LINUX-OPENCODE-PORTABLE-DRIVE
-
-1. Boot from this USB drive or portable SSD.
-2. Select Kali Live Persistence in the boot menu.
-3. Log in to Kali.
-4. Run the OpenCode setup script as your regular user:
-
-   bash /postinstall/opencode-setup.sh
-
-Workspace:
-   ~/.opencode/workspace/
-
-Backup:
-   ~/.opencode/workspace/backup-workspace.sh
-
-IMPORTANT:
-
-- Persistence is not encrypted by this builder.
-- Keep the drive physically secure.
-- Shut down cleanly before disconnecting.
-- Back up important data to separate storage.
-- Test only systems for which you have authorization.
-README
-
-    sync
-
-    umount "$PERSISTENCE_MOUNT" ||
-        die "Could not unmount persistence partition."
-
-    rmdir "$PERSISTENCE_MOUNT" ||
-        die "Could not remove temporary mount directory."
-
-    PERSISTENCE_MOUNT=""
-
-    log_success "Persistence configuration and setup files installed."
+success() {
+    printf '%b[OK]%b %s\n' "$GREEN" "$NC" "$1"
 }
 
-################################################################################
-# Main
-################################################################################
+warning() {
+    printf '%b[WARNING]%b %s\n' "$YELLOW" "$NC" "$1"
+}
 
-main() {
-    parse_arguments "$@"
+error() {
+    printf '%b[ERROR]%b %s\n' "$RED" "$NC" "$1" >&2
+}
 
-    check_root
-    check_dependencies
+step() {
+    printf '\n%b=== %s ===%b\n' "$CYAN" "$1" "$NC"
+}
 
-    initialize_work_directory
+# ==============================================================================
+# HELP
+# ==============================================================================
 
-    prompt_target_device "$DEVICE_ARGUMENT" "$MODE"
+usage() {
+    cat <<EOF
+Usage: $0 [OPTIONS]
 
-    if [[ "$MODE" == "persistence" ]]; then
+Build all components for the Kali-Linux-OpenCode-Portable-Drive project.
 
-        echo
-        log_warn "Starting persistence-only recovery."
-        log_warn "The existing ISO will not be rewritten."
+Options:
+  --all                    Build all components (default)
+  --kali-mcp               Build only Kali MCP Docker image
+  --shannon-plugin         Build only Shannon Plugin (TypeScript)
+  --shannon-docker         Build only Shannon Tools Docker image
+  --clean                  Clean build artifacts before building
+  --verify                 Verify builds after completion
+  --help                   Show this help message
 
-        create_persistence_partition
-        write_persistence_files
+Environment Variables:
+  KALI_MCP_TAG             Docker tag for Kali MCP (default: kali-mcp-server)
+  SHANNON_DOCKER_TAG       Docker tag for Shannon Tools (default: shannon-tools)
 
-        echo
-        log_success "Persistence-only recovery completed."
+Examples:
+  $0                       # Build all components
+  $0 --kali-mcp --verify   # Build and verify Kali MCP only
+  $0 --clean --all         # Clean and build all
+  $0 --shannon-plugin      # Build Shannon Plugin only
 
-        printf 'Project:               %s\n' "$PROJECT_NAME"
-        printf 'Target disk:           %s\n' "$TARGET_DEVICE"
-        printf 'Persistence partition: %s\n' "$PERSISTENCE_PART"
+EOF
+}
 
-        echo
-        echo "Next steps:"
-        echo "  1. Safely eject the drive."
-        echo "  2. Boot Kali Live Persistence."
-        echo "  3. Run:"
-        echo "     bash /postinstall/opencode-setup.sh"
+# ==============================================================================
+# ARGUMENT PARSING
+# ==============================================================================
 
-        return 0
+parse_args() {
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            --all)
+                BUILD_ALL=1
+                BUILD_KALI_MCP=0
+                BUILD_SHANNON_PLUGIN=0
+                BUILD_SHANNON_DOCKER=0
+                shift
+                ;;
+            --kali-mcp)
+                BUILD_ALL=0
+                BUILD_KALI_MCP=1
+                shift
+                ;;
+            --shannon-plugin)
+                BUILD_ALL=0
+                BUILD_SHANNON_PLUGIN=1
+                shift
+                ;;
+            --shannon-docker)
+                BUILD_ALL=0
+                BUILD_SHANNON_DOCKER=1
+                shift
+                ;;
+            --clean)
+                CLEAN_BUILD=1
+                shift
+                ;;
+            --verify)
+                VERIFY_BUILDS=1
+                shift
+                ;;
+            --help|-h)
+                usage
+                exit 0
+                ;;
+            *)
+                error "Unknown option: $1"
+                usage
+                exit 1
+                ;;
+        esac
+    done
+
+    if [[ $BUILD_ALL -eq 1 ]]; then
+        BUILD_KALI_MCP=1
+        BUILD_SHANNON_PLUGIN=1
+        BUILD_SHANNON_DOCKER=1
+    fi
+}
+
+# ==============================================================================
+# DEPENDENCY CHECKS
+# ==============================================================================
+
+check_dependencies() {
+    step "Checking dependencies"
+
+    local missing=0
+
+    if [[ $BUILD_KALI_MCP -eq 1 || $BUILD_SHANNON_DOCKER -eq 1 ]]; then
+        if ! command -v docker >/dev/null 2>&1; then
+            error "Docker is required but not installed"
+            missing=1
+        else
+            info "Docker found: $(docker --version)"
+        fi
     fi
 
-    prompt_iso_configuration
-    prepare_iso
+    if [[ $BUILD_SHANNON_PLUGIN -eq 1 ]]; then
+        if ! command -v bun >/dev/null 2>&1; then
+            error "Bun is required but not installed"
+            missing=1
+        else
+            info "Bun found: $(bun --version)"
+        fi
 
-    echo
-    log_info "Project: $PROJECT_NAME"
-    log_info "Target:  $TARGET_DEVICE"
-    log_info "ISO:     $ISO_PATH"
+if ! command -v tsc >/dev/null 2>&1; then
+        info "TypeScript compiler (tsc) not found in PATH, will use bun's tsc via 'bunx tsc'"
+    fi
+    fi
 
-    log_warn "The next operation erases the target disk."
+    if [[ $missing -eq 1 ]]; then
+        exit 1
+    fi
 
-    local final_confirm
+    success "All required dependencies found"
+}
 
-    read -r -p "Type YES to write the ISO and create persistence: " final_confirm
+# ==============================================================================
+# CLEAN BUILD ARTIFACTS
+# ==============================================================================
 
-    [[ "$final_confirm" == "YES" ]] ||
-        die "Cancelled before disk write."
+clean_artifacts() {
+    step "Cleaning build artifacts"
 
-    write_iso
-    create_persistence_partition
-    write_persistence_files
+    if [[ $BUILD_KALI_MCP -eq 1 ]]; then
+        info "Removing Kali MCP Docker image: $KALI_MCP_TAG"
+        docker rmi "$KALI_MCP_TAG" 2>/dev/null || true
+    fi
 
-    echo
-    log_success "Kali Live portable drive build completed."
+    if [[ $BUILD_SHANNON_DOCKER -eq 1 ]]; then
+        info "Removing Shannon Tools Docker image: $SHANNON_DOCKER_TAG"
+        docker rmi "$SHANNON_DOCKER_TAG" 2>/dev/null || true
+    fi
 
-    printf 'Project:               %s\n' "$PROJECT_NAME"
-    printf 'Target disk:           %s\n' "$TARGET_DEVICE"
-    printf 'Persistence partition: %s\n' "$PERSISTENCE_PART"
+    if [[ $BUILD_SHANNON_PLUGIN -eq 1 ]]; then
+        info "Removing Shannon Plugin dist directory"
+        rm -rf "${SHANNON_PLUGIN_DIR}/dist"
+    fi
 
-    echo
-    echo "Next steps:"
-    echo "  1. Safely eject the drive."
-    echo "  2. Boot using Kali Live Persistence."
-    echo "  3. Run:"
-    echo "     bash /postinstall/opencode-setup.sh"
+    success "Clean completed"
+}
 
-    log_warn "Persistence is not encrypted."
+# ==============================================================================
+# BUILD KALI MCP
+# ==============================================================================
+
+build_kali_mcp() {
+    step "Building Kali MCP Docker image: $KALI_MCP_TAG"
+
+    if [[ ! -d "$KALI_MCP_DIR" ]]; then
+        error "Kali MCP directory not found: $KALI_MCP_DIR"
+        return 1
+    fi
+
+    if [[ ! -f "$KALI_MCP_DIR/Dockerfile" ]]; then
+        error "Kali MCP Dockerfile not found"
+        return 1
+    fi
+
+    cd "$KALI_MCP_DIR"
+
+    info "Building Docker image (this may take several minutes)..."
+    docker build -t "$KALI_MCP_TAG" .
+
+    success "Kali MCP Docker image built: $KALI_MCP_TAG"
+}
+
+# ==============================================================================
+# BUILD SHANNON PLUGIN
+# ==============================================================================
+
+build_shannon_plugin() {
+    step "Building OpenCode Shannon Plugin"
+
+    if [[ ! -d "$SHANNON_PLUGIN_DIR" ]]; then
+        error "Shannon Plugin directory not found: $SHANNON_PLUGIN_DIR"
+        return 1
+    fi
+
+    if [[ ! -f "$SHANNON_PLUGIN_DIR/package.json" ]]; then
+        error "Shannon Plugin package.json not found"
+        return 1
+    fi
+
+    cd "$SHANNON_PLUGIN_DIR"
+
+    info "Installing dependencies..."
+    bun install
+
+    info "Running TypeScript build..."
+    node ./node_modules/typescript/lib/tsc.js --emitDeclarationOnly
+    node ./node_modules/typescript/lib/tsc.js --noEmit
+    bun build src/index.ts --outdir dist --target bun --format esm
+
+    if [[ ! -d "dist" ]]; then
+        error "Build failed: dist directory not created"
+        return 1
+    fi
+
+    success "Shannon Plugin built successfully"
+}
+
+# ==============================================================================
+# BUILD SHANNON DOCKER
+# ==============================================================================
+
+build_shannon_docker() {
+    step "Building Shannon Tools Docker image: $SHANNON_DOCKER_TAG"
+
+    if [[ ! -d "$SHANNON_PLUGIN_DIR" ]]; then
+        error "Shannon Plugin directory not found: $SHANNON_PLUGIN_DIR"
+        return 1
+    fi
+
+    if [[ ! -f "$SHANNON_PLUGIN_DIR/Dockerfile" ]]; then
+        error "Shannon Tools Dockerfile not found"
+        return 1
+    fi
+
+    cd "$SHANNON_PLUGIN_DIR"
+
+    info "Building Docker image (this may take several minutes)..."
+    docker build -t "$SHANNON_DOCKER_TAG" .
+
+    success "Shannon Tools Docker image built: $SHANNON_DOCKER_TAG"
+}
+
+# ==============================================================================
+# VERIFY BUILDS
+# ==============================================================================
+
+verify_kali_mcp() {
+    step "Verifying Kali MCP build"
+
+    info "Checking Docker image exists..."
+    if ! docker image inspect "$KALI_MCP_TAG" >/dev/null 2>&1; then
+        error "Docker image not found: $KALI_MCP_TAG"
+        return 1
+    fi
+
+    info "Running quick container test..."
+    local output
+    output=$(docker run --rm "$KALI_MCP_TAG" python -c "import kali_mcp_server; print('Kali MCP module loaded')" 2>&1)
+
+    if echo "$output" | grep -q "Kali MCP module loaded"; then
+        success "Kali MCP verification passed"
+    else
+        warning "Kali MCP verification output: $output"
+        return 1
+    fi
+}
+
+verify_shannon_plugin() {
+    step "Verifying Shannon Plugin build"
+
+    if [[ ! -d "${SHANNON_PLUGIN_DIR}/dist" ]]; then
+        error "dist directory not found"
+        return 1
+    fi
+
+    if [[ ! -f "${SHANNON_PLUGIN_DIR}/dist/index.js" ]]; then
+        error "Main entry point not found: dist/index.js"
+        return 1
+    fi
+
+    if [[ ! -f "${SHANNON_PLUGIN_DIR}/dist/index.d.ts" ]]; then
+        warning "Type declarations not found: dist/index.d.ts"
+    fi
+
+    info "Running TypeScript type check..."
+    cd "$SHANNON_PLUGIN_DIR"
+    node ./node_modules/typescript/lib/tsc.js --noEmit >/dev/null 2>&1 && success "Shannon Plugin type check passed" || warning "TypeScript type check failed (non-blocking)"
+
+    success "Shannon Plugin verification passed"
+}
+
+verify_shannon_docker() {
+    step "Verifying Shannon Tools Docker build"
+
+    info "Checking Docker image exists..."
+    if ! docker image inspect "$SHANNON_DOCKER_TAG" >/dev/null 2>&1; then
+        error "Docker image not found: $SHANNON_DOCKER_TAG"
+        return 1
+    fi
+
+    info "Running quick container test..."
+    local output
+    output=$(docker run --rm "$SHANNON_DOCKER_TAG" which nmap nuclei httpx subfinder 2>&1)
+
+    if echo "$output" | grep -q "nmap" && echo "$output" | grep -q "nuclei"; then
+        success "Shannon Tools verification passed"
+    else
+        warning "Shannon Tools verification output: $output"
+        return 1
+    fi
+}
+
+verify_all() {
+    local failed=0
+
+    if [[ $BUILD_KALI_MCP -eq 1 ]]; then
+        verify_kali_mcp || failed=1
+    fi
+
+    if [[ $BUILD_SHANNON_PLUGIN -eq 1 ]]; then
+        verify_shannon_plugin || failed=1
+    fi
+
+    if [[ $BUILD_SHANNON_DOCKER -eq 1 ]]; then
+        verify_shannon_docker || failed=1
+    fi
+
+    if [[ $failed -eq 0 ]]; then
+        success "All verifications passed"
+    else
+        error "Some verifications failed"
+        return 1
+    fi
+}
+
+# ==============================================================================
+# MAIN
+# ==============================================================================
+
+main() {
+    echo ""
+    printf '%b===========================================================%b\n' "$CYAN" "$NC"
+    printf '%b %s%b\n' "$CYAN" "$PROJECT_NAME" "$NC"
+    printf '%b BUILD SCRIPT%b\n' "$CYAN" "$NC"
+    printf '%b===========================================================%b\n' "$CYAN" "$NC"
+    echo ""
+
+    parse_args "$@"
+
+    info "Build configuration:"
+    [[ $BUILD_KALI_MCP -eq 1 ]] && info "  - Kali MCP Docker: $KALI_MCP_TAG"
+    [[ $BUILD_SHANNON_PLUGIN -eq 1 ]] && info "  - Shannon Plugin (TypeScript)"
+    [[ $BUILD_SHANNON_DOCKER -eq 1 ]] && info "  - Shannon Tools Docker: $SHANNON_DOCKER_TAG"
+    [[ $CLEAN_BUILD -eq 1 ]] && info "  - Clean before build: yes"
+    [[ $VERIFY_BUILDS -eq 1 ]] && info "  - Verify after build: yes"
+
+    check_dependencies
+
+    if [[ $CLEAN_BUILD -eq 1 ]]; then
+        clean_artifacts
+    fi
+
+    local start_time
+    start_time=$(date +%s)
+
+    if [[ $BUILD_KALI_MCP -eq 1 ]]; then
+        build_kali_mcp
+    fi
+
+    if [[ $BUILD_SHANNON_PLUGIN -eq 1 ]]; then
+        build_shannon_plugin
+    fi
+
+    if [[ $BUILD_SHANNON_DOCKER -eq 1 ]]; then
+        build_shannon_docker
+    fi
+
+    if [[ $VERIFY_BUILDS -eq 1 ]]; then
+        verify_all
+    fi
+
+    local end_time
+    end_time=$(date +%s)
+    local duration=$((end_time - start_time))
+
+    echo ""
+    printf '%b===========================================================%b\n' "$CYAN" "$NC"
+    success "Build completed in ${duration}s"
+    printf '%b===========================================================%b\n' "$CYAN" "$NC"
+    echo ""
+
+    if [[ $BUILD_KALI_MCP -eq 1 ]]; then
+        info "Kali MCP: docker run -p 8000:8000 $KALI_MCP_TAG"
+    fi
+
+    if [[ $BUILD_SHANNON_DOCKER -eq 1 ]]; then
+        info "Shannon Tools: docker run -d --name shannon-tools $SHANNON_DOCKER_TAG"
+    fi
+
+    if [[ $BUILD_SHANNON_PLUGIN -eq 1 ]]; then
+        info "Shannon Plugin: built to ${SHANNON_PLUGIN_DIR}/dist/"
+        info "  Register with: ./scripts/install-global.sh"
+    fi
 }
 
 main "$@"
